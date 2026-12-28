@@ -1,0 +1,417 @@
+version: 1
+environment:
+  packages: [git, python-3.13]
+checks:
+  drift:
+    description: >-
+      Fails when a pull request reads an environment variable that nothing in the
+      repository documents, and warns when it removes the last read of a variable
+      the environment template still lists.
+    docs: env-drift.md
+    shell: python-3.13
+    timeout: 5m
+    script: |
+      """env-drift: keep the environment variables a project reads in sync with the
+      environment variables it documents.
+
+      This program runs as a Chainguard Check on every pull request. It looks only at
+      what the pull request changes:
+
+        * it fails when a changed file reads an environment variable that nothing in
+          the repository documents (an env template, a compose file, the README or a
+          page under docs/), and
+        * it warns when a pull request removes the last read of a variable that the
+          env template still lists.
+
+      It needs no network access, no credentials, and writes nothing. A repository
+      that documents nothing is left alone.
+      """
+
+      import glob
+      import os
+      import re
+      import subprocess
+      import sys
+
+      PROGRAM = "env-drift"
+
+      # Only files with these extensions are read for environment variable lookups.
+      CODE_EXTENSIONS = (
+          ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+          ".go", ".rb", ".rs", ".java", ".kt", ".kts", ".php", ".cs",
+          ".ex", ".exs", ".dart", ".swift", ".scala", ".clj",
+      )
+
+      # Directories that hold other people's code, build output, or caches.
+      SKIP_DIR_PARTS = {
+          "node_modules", "vendor", "third_party", "dist", "build", "out",
+          "target", "coverage", "__pycache__", ".venv", "venv", ".git",
+          ".next", ".nuxt", ".terraform", "bower_components", "Pods", ".tox",
+          ".mypy_cache", ".pytest_cache", "site-packages", ".gradle", ".idea",
+      }
+
+      # Each entry is (regex for reading a file, regex that a POSIX grep accepts).
+      # The first group is the variable name. POSIX ERE has no lookbehind, so the few
+      # patterns that use one carry a plain variant for `git grep`.
+      RAW_PATTERNS = [
+          # JavaScript and TypeScript
+          (r"\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)", None),
+          (r"\bprocess\.env\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]", None),
+          (r"\bimport\.meta\.env\.([A-Za-z_][A-Za-z0-9_]*)", None),
+          (r"\bimport\.meta\.env\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]", None),
+          # Python
+          (r"\bos\.environ\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]", None),
+          (r"\bos\.environ\.get\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", None),
+          (r"\bos\.getenv\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", None),
+          (r"\bos\.environ\.setdefault\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", None),
+          (r"(?<![\w.])environ\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]",
+           r"\benviron\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]"),
+          (r"(?<![\w.])getenv\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]",
+           r"\bgetenv\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]"),
+          # Go
+          (r"\bos\.Getenv\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          (r"\bos\.LookupEnv\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          # Ruby
+          (r"\bENV\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]", None),
+          (r"\bENV\.fetch\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", None),
+          # Rust
+          (r"\benv::var\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          (r"\benv::var_os\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          (r"\benv!\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          (r"\boption_env!\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          # Java, Kotlin, Scala
+          (r"\bSystem\.getenv\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          # PHP
+          (r"\bgetenv\(\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]", None),
+          (r"\$_ENV\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]", None),
+          # C#
+          (r"\bEnvironment\.GetEnvironmentVariable\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          # Elixir
+          (r"\bSystem\.get_env\(\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+          # Dart
+          (r"\bPlatform\.environment\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]", None),
+          # Swift
+          (r"\bProcessInfo\.process\.environment\[\s*\"([A-Za-z_][A-Za-z0-9_]*)\"", None),
+      ]
+
+      PATTERN_RES = [re.compile(full) for full, _ in RAW_PATTERNS]
+      GREP_COMBINED = "|".join("(%s)" % (grep or full) for full, grep in RAW_PATTERNS)
+
+      # `const { A, B } = process.env` reads A and B.
+      DESTRUCTURE_RES = [
+          re.compile(r"\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*process\.env\b"),
+          re.compile(r"\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*import\.meta\.env\b"),
+      ]
+
+      # Names that the platform or the runtime provides, so projects rarely document
+      # them. A variable a project reads on purpose belongs in its template.
+      ALLOWED_NAMES = {
+          "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "TERM",
+          "TMPDIR", "TMP", "TZ", "LANG", "LANGUAGE", "HOSTNAME", "SHLVL", "IFS",
+          "CI", "UID", "GID", "EDITOR", "PAGER", "COLUMNS", "LINES",
+      }
+      ALLOWED_PREFIXES = (
+          "GITHUB_", "CHAINGUARD_", "CG_", "RUNNER_", "INPUT_", "npm_",
+          "AWS_EXECUTION_ENV", "KUBERNETES_", "LD_",
+      )
+
+      # Files that document a project's environment. The first group is a template,
+      # the second names a variable inside a compose service, the third is prose.
+      TEMPLATE_NAMES = (
+          ".env.example", ".env.sample", ".env.template", ".env.dist",
+          ".env.defaults", "env.example", ".env.ci", ".env.test.example",
+      )
+      COMPOSE_GLOBS = (
+          "docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml",
+      )
+      DOC_GLOBS = ("README.md", "README.markdown", "readme.md", "docs/*.md", "docs/**/*.md")
+      IGNORE_FILE = ".env-drift-ignore"
+
+      NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]{1,63}\Z")
+      MAX_FILE_BYTES = 1_000_000
+      MAX_ANNOTATIONS = 50
+
+
+      def emit(line):
+          sys.stdout.write(line + "\n")
+
+
+      def notice(message):
+          emit("%s: %s" % (PROGRAM, message))
+
+
+      def git(*args, **kwargs):
+          """Run a git command and return its stdout, or None when it fails.
+
+          `git grep` exits with 1 when it finds nothing, which is an answer rather
+          than a failure, so a caller can name the exit codes that count as success.
+          """
+          ok = kwargs.pop("ok", (0,))
+          try:
+              done = subprocess.run(
+                  ("git",) + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              )
+          except OSError:
+              return None
+          if done.returncode not in ok:
+              return None
+          return done.stdout.decode("utf-8", "replace")
+
+
+      def is_code_file(path):
+          if os.path.splitext(path)[1].lower() not in CODE_EXTENSIONS:
+              return False
+          if path.endswith((".min.js", ".min.css", ".bundle.js")):
+              return False
+          parts = path.split("/")
+          return not any(part in SKIP_DIR_PARTS for part in parts[:-1])
+
+
+      def read_text(path):
+          try:
+              if os.path.getsize(path) > MAX_FILE_BYTES:
+                  return None
+              with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                  return handle.read()
+          except OSError:
+              return None
+
+
+      def is_name(token):
+          return bool(NAME_RE.match(token))
+
+
+      def extract(text):
+          """Yield (variable name, line number) for every environment lookup."""
+          for number, line in enumerate(text.splitlines(), 1):
+              if "env" not in line.lower():
+                  continue
+              for pattern in PATTERN_RES:
+                  for match in pattern.finditer(line):
+                      if is_name(match.group(1)):
+                          yield match.group(1), number
+              for pattern in DESTRUCTURE_RES:
+                  for match in pattern.finditer(line):
+                      for part in match.group(1).split(","):
+                          token = part.split("=")[0].split(":")[0].strip().strip("'\" ")
+                          if is_name(token):
+                              yield token, number
+
+
+      def names_at_revision(rev):
+          """Every variable read anywhere in the repository at a revision."""
+          pathspecs = ["*" + extension for extension in CODE_EXTENSIONS]
+          output = git("grep", "-h", "-I", "-o", "-E", GREP_COMBINED, rev, "--", *pathspecs, ok=(0, 1))
+          if output is None:
+              return None
+          names = set()
+          for token in output.splitlines():
+              for pattern in PATTERN_RES:
+                  for match in pattern.finditer(token):
+                      if is_name(match.group(1)):
+                          names.add(match.group(1))
+          return names
+
+
+      def template_names(text):
+          names = set()
+          for line in text.splitlines():
+              match = re.match(
+                  r"^\s*(?:export\s+)?#?\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+              if match:
+                  names.add(match.group(1))
+          return names
+
+
+      def compose_names(text):
+          names = set()
+          inside = False
+          indent = 0
+          for line in text.splitlines():
+              stripped = line.strip()
+              if re.match(r"^environment\s*:\s*$", stripped):
+                  inside = True
+                  indent = len(line) - len(line.lstrip())
+                  continue
+              if not inside:
+                  continue
+              if not stripped or stripped.startswith("#"):
+                  continue
+              current = len(line) - len(line.lstrip())
+              if current <= indent:
+                  inside = False
+                  continue
+              match = re.match(r"^-\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)", stripped)
+              if match:
+                  names.add(match.group(1))
+                  continue
+              match = re.match(r"^['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?\s*:", stripped)
+              if match:
+                  names.add(match.group(1))
+          return names
+
+
+      def documented_in_docs(name, text):
+          """Whether a page presents the name as a variable rather than mentions it."""
+          escaped = re.escape(name)
+          patterns = (
+              r"`\s*%s\s*`" % escaped,
+              r"`\s*%s\s*=" % escaped,
+              r"\|\s*`?%s`?\s*\|" % escaped,
+          )
+          return any(re.search(pattern, text) for pattern in patterns)
+
+
+      def is_allowed(name):
+          return name in ALLOWED_NAMES or name.startswith(ALLOWED_PREFIXES)
+
+
+      def main():
+          if git("rev-parse", "--git-dir") is None:
+              notice("this directory is not a git repository, so there is nothing to compare.")
+              return 0
+
+          base = os.environ.get("CHAINGUARD_BASE_REVISION", "").strip()
+          if not base:
+              base = (git("rev-parse", "--verify", "--quiet", "HEAD^1") or "").strip()
+          base = base or None
+
+          if base:
+              changed = git("diff", "--name-only", "--diff-filter=AMR", base, "HEAD")
+              if changed is None:
+                  notice("could not compare HEAD with the base commit, so nothing was checked.")
+                  return 0
+              candidates = [line for line in changed.splitlines() if line.strip()]
+              scope = "the %d file(s) this change touches" % len(candidates)
+          else:
+              candidates = [line for line in (git("ls-tree", "-r", "--name-only", "HEAD") or "").splitlines() if line.strip()]
+              scope = "every file in the repository"
+
+          changed_files = [path for path in candidates if is_code_file(path) and os.path.isfile(path)]
+
+          reads = {}
+          for path in changed_files:
+              text = read_text(path)
+              if text is None:
+                  continue
+              for name, line in extract(text):
+                  reads.setdefault(name, []).append((path, line))
+
+          head_reads = names_at_revision("HEAD") or set(reads)
+
+          base_reads = set()
+          if base:
+              found = names_at_revision(base)
+              if found is None:
+                  notice("could not read the base commit, so nothing was checked.")
+                  return 0
+              base_reads = found
+
+          documented_template = set()
+          template_files = []
+          extra = os.environ.get("ENV_DRIFT_TEMPLATE", "").replace(",", " ").split()
+          for name in list(TEMPLATE_NAMES) + extra:
+              for path in sorted(glob.glob(name)):
+                  if os.path.isfile(path):
+                      text = read_text(path)
+                      if text is not None:
+                          documented_template |= template_names(text)
+                          template_files.append(path)
+          for pattern in COMPOSE_GLOBS:
+              for path in sorted(glob.glob(pattern)):
+                  text = read_text(path)
+                  if text is not None:
+                      documented_template |= compose_names(text)
+                      template_files.append(path)
+
+          documented_docs = set()
+          doc_files = []
+          for pattern in DOC_GLOBS:
+              for path in sorted(glob.glob(pattern, recursive=True)):
+                  if os.path.isfile(path):
+                      text = read_text(path)
+                      if text is not None:
+                          doc_files.append(path)
+                          for name in set(reads) | documented_template:
+                              if documented_in_docs(name, text):
+                                  documented_docs.add(name)
+
+          if not template_files and not doc_files:
+              notice("no env template, compose file or README to compare against, so nothing was checked.")
+              notice("add a .env.example that lists the variables the project reads to turn %s on." % PROGRAM)
+              return 0
+
+          ignored = set()
+          if os.path.isfile(IGNORE_FILE):
+              text = read_text(IGNORE_FILE) or ""
+              for line in text.splitlines():
+                  token = line.split("#")[0].strip()
+                  if token:
+                      ignored.add(token)
+
+          documented = documented_template | documented_docs
+          missing = sorted(
+              name for name in reads
+              if name not in base_reads and name not in documented
+              and name not in ignored and not is_allowed(name)
+          )
+          stale = sorted(
+              name for name in documented_template
+              if name in base_reads and name not in head_reads and name not in ignored
+          )
+          known = [name for name in reads if name in base_reads]
+
+          template_label = template_files[0] if template_files else "the project's docs"
+
+          for name in missing[:MAX_ANNOTATIONS]:
+              path, line = sorted(reads[name])[0]
+              emit(
+                  "::error file=%s,line=%d,title=Undocumented environment variable::"
+                  "%s is read here but nothing in the repository documents it. "
+                  "Add \"%s=\" to %s, or list it in %s if the project does not need it."
+                  % (path, line, name, name, template_label, IGNORE_FILE)
+              )
+
+          for name in stale[:MAX_ANNOTATIONS]:
+              emit(
+                  "::warning title=Unused environment variable::"
+                  "%s is still in %s, but nothing reads it any more." % (name, template_label)
+              )
+
+          emit("")
+          emit("::sandbox-summary::")
+          if missing:
+              emit("### %d undocumented environment variable%s" % (len(missing), "" if len(missing) == 1 else "s"))
+              emit("")
+              emit("| Variable | Read at |")
+              emit("| --- | --- |")
+              for name in missing[:MAX_ANNOTATIONS]:
+                  for path, line in sorted(reads[name])[:3]:
+                      emit("| `%s` | `%s:%d` |" % (name, path, line))
+              emit("")
+              emit("Add each variable to `%s` with a safe placeholder value, "
+                   "or list it in `%s`." % (template_label, IGNORE_FILE))
+              if len(missing) > MAX_ANNOTATIONS:
+                  emit("")
+                  emit("And %d more." % (len(missing) - MAX_ANNOTATIONS))
+          elif stale:
+              emit("### Nothing undocumented")
+              emit("")
+              emit("%d variable%s in `%s` %s no longer read. Remove %s or keep %s on purpose."
+                   % (len(stale), "" if len(stale) == 1 else "s", template_label,
+                      "is" if len(stale) == 1 else "are", "it" if len(stale) == 1 else "them",
+                      "it" if len(stale) == 1 else "them"))
+          else:
+              emit("### Every environment variable is documented")
+              emit("")
+              emit("Checked %s against %s." % (scope, ", ".join("`%s`" % p for p in (template_files or doc_files)[:3])))
+          emit("::end-sandbox-summary::")
+
+          notice("%d new variable(s), %d already known, %d documented, %d undocumented, %d unused."
+                 % (len(reads) - len(known), len(known), len(documented), len(missing), len(stale)))
+
+          return 1 if missing else 0
+
+
+      if __name__ == "__main__":
+          sys.exit(main())
